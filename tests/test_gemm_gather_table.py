@@ -79,15 +79,16 @@ def test_gather_table_plan_observer(fused, monkeypatch):
 
 
 @torch.inference_mode()
-def test_prepared_swiglu_gather_live_prefixes(monkeypatch):
+@pytest.mark.parametrize("bind_method", ["bind", "bind_launch"])
+def test_prepared_swiglu_gather_live_prefixes(monkeypatch, bind_method):
     from quack.epilogue.library import linear_act_mod
-    from quack.hopper_swiglu_gather import HopperSwiGLUGatherPlan
+    from quack import hopper_swiglu_gather
 
     torch.manual_seed(123)
     device, k, n = "cuda", 64, 128
     xs = tuple(torch.randn(16, k, dtype=torch.bfloat16, device=device) for _ in range(2))
     weights = (torch.randn(2, 2 * n, k, dtype=torch.bfloat16, device=device) / 8).mT
-    ids = tuple(torch.empty(9, dtype=torch.int32, device=device) for _ in xs)
+    ids = tuple(torch.empty(size, dtype=torch.int32, device=device) for size in (9, 13))
     table = torch.zeros(3, 6, dtype=torch.int32, device=device)
     ready = torch.zeros(1, dtype=torch.int32, device=device)
     out = torch.empty(18, n, dtype=torch.bfloat16, device=device)
@@ -98,17 +99,30 @@ def test_prepared_swiglu_gather_live_prefixes(monkeypatch):
     mod = linear_act_mod("swiglu", gated=True, has_c=False, has_rowvec=False,
                          has_colvec=False, sr=False, has_alpha=False)
     monkeypatch.setattr(mod, "_plan_cache", {})
-    plan = HopperSwiGLUGatherPlan(xs, weights, A_idx=ids, gather_work_table=table,
-                                  gather_work_table_ready=ready, postact_out=out, config=config)
+    warm_args = []
+    run_plan = hopper_swiglu_gather.run_gemm_epi_plan
+
+    def record_launch(*args, multi_buffer_gather, **kwargs):
+        warm_args.append(multi_buffer_gather)
+        return run_plan(*args, multi_buffer_gather=multi_buffer_gather, **kwargs)
+
+    monkeypatch.setattr(hopper_swiglu_gather, "run_gemm_epi_plan", record_launch)
+    plan = hopper_swiglu_gather.HopperSwiGLUGatherPlan(
+        xs, weights, A_idx=ids, gather_work_table=table, gather_work_table_ready=ready,
+        postact_out=out, config=config,
+    )
+    bind = getattr(plan, bind_method)
     with pytest.raises(ValueError, match="extents"):
-        plan.bind(10, 1)
+        bind(10, 1)
     with pytest.raises(ValueError, match="extents"):
-        plan.bind(2, 4)
+        bind(2, 4)
     for epoch, (rows, work) in enumerate(((1, 0), (3, 1), (5, 2), (1, 0), (2, 1), (3, 2))):
         out.fill_(77)
         for src, index in enumerate(ids):
-            index.copy_((torch.arange(9, device=device) * (1 + src) + epoch) % xs[src].shape[0])
-        binding = plan.bind(rows, work)
+            index.copy_((torch.arange(index.numel(), device=device) * (1 + src) + epoch)
+                        % xs[src].shape[0])
+        binding = bind(rows, work)
+        assert binding.table.shape[0] == work and binding.output.shape[0] == rows * len(xs)
         ready.fill_(work)
         events = []
         if not work:
@@ -116,6 +130,9 @@ def test_prepared_swiglu_gather_live_prefixes(monkeypatch):
             assert events == [] and (out == 77).all()
             continue
         ends = [[rows // 2, rows - rows // 2], [rows, rows]] if work == 2 else [[rows, rows]]
+        if epoch == 2:
+            # A descriptor can become ready with only a secondary source in it.
+            ends[0] = [0, rows]
         lo = [0, 0]
         reference = []
         for expert, hi in enumerate(ends):
@@ -137,9 +154,17 @@ def test_prepared_swiglu_gather_live_prefixes(monkeypatch):
             monkeypatch.setattr("quack.epilogue.frontend._mod_gemm_key", reject_lookup)
         else:
             assert events == ["plan_reused"]
+            if bind_method == "bind_launch":
+                assert "_live_extra" not in vars(binding)
+                assert warm_args[-1] is warm_args[0]
+                assert warm_args[-1].a_idx_buffers[0] is ids[1]
+            else:
+                assert warm_args[-1].a_idx_buffers[0] is binding.indices[1]
         torch.testing.assert_close(binding.output.float(), torch.cat(reference),
                                    atol=6e-2, rtol=2e-3)
         assert (out[2 * rows:] == 77).all()
+        for logical, backing in zip(binding.indices, ids):
+            assert logical.shape == (rows,) and logical.data_ptr() == backing.data_ptr()
 
 
 @torch.inference_mode()

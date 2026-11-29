@@ -1,6 +1,6 @@
 """Prepared SM90 SwiGLU gather from fixed source buffers with changing live prefixes."""
 
-from functools import partial
+from functools import cached_property, partial
 from typing import Callable, NamedTuple
 
 import torch
@@ -16,6 +16,30 @@ class BoundSwiGLUGather(NamedTuple):
     table: torch.Tensor
     output: torch.Tensor
     launch: Callable
+
+
+class SwiGLUGatherLaunch:
+    """One generation's launch operands and, on demand, its logical index views."""
+
+    def __init__(self, plan, source_index_rows, table_rows):
+        self._plan = plan
+        self._first_index = plan._indices[0][:source_index_rows]
+        self.table = plan._table[:table_rows]
+        self.output = plan._output[:source_index_rows * len(plan._indices)]
+
+    @cached_property
+    def _live_extra(self):
+        rows = self._first_index.shape[0]
+        fixed = self._plan._fixed_extra
+        indices = tuple(index[:rows] for index in fixed.a_idx_buffers)
+        return MultiBufferGatherArguments(fixed.x_buffers, indices)
+
+    @cached_property
+    def indices(self):
+        return (self._first_index, *self._live_extra.a_idx_buffers)
+
+    def launch(self, *, plan_observer=None):
+        self._plan._run(self, self._plan._fixed_extra, plan_observer=plan_observer)
 
 
 class HopperSwiGLUGatherPlan:
@@ -69,42 +93,45 @@ class HopperSwiGLUGatherPlan:
         self._table = gather_work_table
         self._ready = gather_work_table_ready
         self._output = postact_out
+        self._fixed_extra = MultiBufferGatherArguments(self._xs[1:], self._indices[1:])
         self._max_source_rows = min(postact_out.shape[0] // len(self._xs),
                                     *(i.shape[0] for i in self._indices))
         self._config, self._sm_count = config, sm_count
         self._plan = None
 
-    def bind(self, source_index_rows: int, table_rows: int) -> BoundSwiGLUGather:
-        """Make the current views once. Padding stays outside every kernel operand."""
+    def bind_launch(self, source_index_rows: int, table_rows: int) -> SwiGLUGatherLaunch:
+        """Bind the three live launch operands. Secondary index views are available on demand."""
         if (not 0 <= source_index_rows <= self._max_source_rows
                 or not 0 <= table_rows <= self._table.shape[0]
                 or (table_rows and not source_index_rows)):
             raise ValueError("invalid live extents for prepared SwiGLU gather storage")
-        indices = tuple(i[:source_index_rows] for i in self._indices)
-        table = self._table[:table_rows]
-        output = self._output[:source_index_rows * len(indices)]
-        extra = MultiBufferGatherArguments(self._xs[1:], indices[1:])
-        launch = partial(self._run, indices[0], extra, table, output)
-        return BoundSwiGLUGather(indices, table, output, launch)
+        return SwiGLUGatherLaunch(self, source_index_rows, table_rows)
 
-    def _run(self, first_index, extra, table, output, *, plan_observer=None):
-        if table.shape[0] == 0:
+    def bind(self, source_index_rows: int, table_rows: int) -> BoundSwiGLUGather:
+        """Bind live prefixes for every kernel operand and return all views to the caller."""
+        binding = self.bind_launch(source_index_rows, table_rows)
+        launch = partial(self._run, binding, binding._live_extra)
+        return BoundSwiGLUGather(binding.indices, binding.table, binding.output, launch)
+
+    def _run(self, binding, extra, *, plan_observer=None):
+        if binding.table.shape[0] == 0:
             return
         if self._plan is None:
+            # The frontend validates output M against the sum of the live index lengths.
             self._plan = _gemm_act_call(
-                self._xs[0], self._weights, None, output, None, None, activation="swiglu",
-                A_idx=first_index, gather_work_table=table, gather_work_table_ready=self._ready,
-                multi_buffer_gather_args=extra, concat_layout=("B",), dynamic_scheduler=False,
-                tuned=False, config=self._config, sm_count=self._sm_count,
-                plan_observer=plan_observer,
+                self._xs[0], self._weights, None, binding.output, None, None, activation="swiglu",
+                A_idx=binding._first_index, gather_work_table=binding.table,
+                gather_work_table_ready=self._ready, multi_buffer_gather_args=binding._live_extra,
+                concat_layout=("B",), dynamic_scheduler=False, tuned=False, config=self._config,
+                sm_count=self._sm_count, plan_observer=plan_observer,
             )
             return
         if plan_observer is not None:
             plan_observer("plan_reused")
-        # The SM90 table height, all index lengths and the TileStore output M are symbolic.
-        # bind() varies only these extents and supplies views of the validated operands.
+        # SM90 takes each secondary index address from its fixed buffer. Published table
+        # ranges bound every read. Only the first index, table and output need live shapes.
         run_gemm_epi_plan(
-            self._plan, self._xs[0], self._kernel_weights, None, None, {"mAuxOut": output},
-            A_idx=first_index, gather_table=table, gather_table_ready=self._ready,
+            self._plan, self._xs[0], self._kernel_weights, None, None, {"mAuxOut": binding.output},
+            A_idx=binding._first_index, gather_table=binding.table, gather_table_ready=self._ready,
             multi_buffer_gather=extra,
         )
