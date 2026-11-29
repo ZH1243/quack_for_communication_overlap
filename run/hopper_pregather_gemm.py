@@ -683,11 +683,13 @@ def prepare_grouped_inputs(
     scatter_row_addresses: torch.Tensor | None = None,
     route_weights: torch.Tensor | None = None,
     external_wave_schedule: tuple[torch.Tensor, torch.Tensor] | None = None,
+    identity_row_indices: torch.Tensor | None = None,
 ) -> PregatherInputs:
     """Prepare output and scheduling metadata around an existing expert-major input.
 
     For prepacked inputs, A_idx and the optional gather-table identity_A_idx share
-    the same read-only row indices.
+    the same read-only row indices. A caller may supply identity_row_indices
+    containing 0 through routes - 1 and order its initialization before launch.
     A producer may supply its final scatter address tensor for external output buffers.
     It owns the address contents, including bounds, and must publish them before launch.
     External expert-wave table and prefix views have the same ownership and
@@ -710,6 +712,13 @@ def prepare_grouped_inputs(
             args.gather_table_expert_waves and getattr(args, "gather_table_publish_ready", False)):
         raise ValueError("external_wave_schedule requires expert-wave gather-table ready publication")
     device, dtype = A.device, A.dtype
+    if identity_row_indices is not None and (
+        identity_row_indices.shape != (args.routes,)
+        or identity_row_indices.dtype != torch.int32
+        or identity_row_indices.device != device
+        or not identity_row_indices.is_contiguous()
+    ):
+        raise ValueError("identity_row_indices must be contiguous int32[routes] on the input device")
     if scatter_row_addresses is not None:
         if output_buffers is None or scatter_mapping is not None or args.activation is not None:
             raise ValueError(
@@ -868,7 +877,8 @@ def prepare_grouped_inputs(
             tile_n=args.tile_n if args.n_tile_major_output else None,
             used_rows=sizes if args.n_tile_major_output else None,
         )
-    row_indices = torch.arange(args.routes, dtype=torch.int32, device=device)
+    if identity_row_indices is None:
+        identity_row_indices = torch.arange(args.routes, dtype=torch.int32, device=device)
     return PregatherInputs(
         n_tile_major_tile_n=args.tile_n if args.n_tile_major_output else None,
         scatter_output_rows=tuple(sizes) if args.multi_buffer_scatter else None,
@@ -879,13 +889,13 @@ def prepare_grouped_inputs(
         X=A,
         W_up=W_up,
         W_down=W_down,
-        A_idx=row_indices,
+        A_idx=identity_row_indices,
         cu_seqlens_m=cu_seqlens_m,
         A=A,
         up_output=up_output,
         output=output,
         gather_work_table=gather_work_table,
-        identity_A_idx=row_indices if args.gather_table else None,
+        identity_A_idx=identity_row_indices if args.gather_table else None,
         wave_work_ids=wave_work_ids,
         wave_ready_prefix=wave_ready_prefix,
         wave_store_workspace=wave_store_workspace,

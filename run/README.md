@@ -422,6 +422,13 @@ iterations, compact scatter reductions, mapped-host readiness and a concurrent
 GPU consumer. See the repository README for configuration/cache details and the
 RDMA_CPU_Proxy README for the two-node launch protocol.
 
+`prepare_grouped_inputs(..., identity_row_indices=indices[:routes])` borrows a
+contiguous int32 vector on the input device. Its values must be the packed row
+numbers from zero through `routes - 1`. The caller orders the fill before the
+GEMM and keeps the values immutable through the last reader. Several launches
+can share prefixes of the same reserve. Omitting the argument creates the
+identity vector during input preparation.
+
 `prepare_grouped_inputs(..., route_weights=weights)` accepts an optional contiguous
 FP32 `[routes]` tensor for the non-streaming four-column down gather table. Its
 entries follow logical routed input rows, before scatter; `make_launch` retains

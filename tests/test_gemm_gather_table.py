@@ -897,6 +897,12 @@ def test_wave_ready_publication_tail_and_replay(monkeypatch, cluster_m, single_w
     if external_addresses:
         initial = inputs
         addresses = torch.empty_like(initial.scatter_row_addresses)
+        reserved_indices = torch.arange(2 * args.routes, dtype=torch.int32, device=a.device)
+        live_indices = reserved_indices[:args.routes]
+        for invalid in (reserved_indices, live_indices.view(1, -1), live_indices.long(),
+                        reserved_indices[::2], live_indices.cpu()):
+            with pytest.raises(ValueError, match="identity_row_indices"):
+                runner.prepare_grouped_inputs(args, a, weights, counts, identity_row_indices=invalid)
 
         slab = torch.empty(initial.gather_work_table.numel() + initial.wave_ready_prefix.numel(),
                            dtype=torch.int32, device=a.device)
@@ -909,10 +915,14 @@ def test_wave_ready_publication_tail_and_replay(monkeypatch, cluster_m, single_w
         monkeypatch.setattr(runner, "build_scatter_row_addresses", unexpected_build)
         from run import wave_ready
         monkeypatch.setattr(wave_ready, "build_expert_wave_schedule", unexpected_build)
-        inputs = runner.prepare_grouped_inputs(
-            args, a, weights, counts, output_buffers=initial.output_buffers(),
-            scatter_row_addresses=addresses, external_wave_schedule=(table, prefix),
-        )
+        with monkeypatch.context() as preparation:
+            preparation.setattr(torch, "arange", unexpected_build)
+            inputs = runner.prepare_grouped_inputs(
+                args, a, weights, counts, output_buffers=initial.output_buffers(),
+                scatter_row_addresses=addresses, external_wave_schedule=(table, prefix),
+                identity_row_indices=live_indices,
+            )
+        assert inputs.A_idx is live_indices
         assert inputs.gather_work_table is table and inputs.wave_ready_prefix is prefix
         assert inputs.scatter_row_addresses is addresses
         assert inputs.scatter_mapping is None and inputs.scatter_table is None
