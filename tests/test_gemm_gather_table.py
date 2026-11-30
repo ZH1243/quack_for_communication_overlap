@@ -168,6 +168,52 @@ def test_prepared_swiglu_gather_live_prefixes(monkeypatch, bind_method):
 
 
 @torch.inference_mode()
+@pytest.mark.parametrize("bind_method", ["bind", "bind_launch"])
+def test_prepared_pooled_swiglu_live_prefixes(bind_method):
+    from quack.hopper_swiglu_gather import HopperSwiGLUGatherPlan
+
+    torch.manual_seed(123)
+    dtype = torch.bfloat16
+    pool = torch.randn(32, 64, dtype=dtype, device="cuda")
+    weights = (torch.randn(2, 256, 64, dtype=dtype, device="cuda") / 8).mT
+    flat = torch.empty(12, dtype=torch.int32, device="cuda")
+    descriptors = torch.empty(3, 4, dtype=torch.int32, device="cuda")
+    ready = torch.zeros(1, dtype=torch.int32, device="cuda")
+    output = torch.empty(12, 128, dtype=dtype, device="cuda")
+    config = GemmConfig(tile_m=64, tile_n=128, pingpong=True, cluster_m=2, cluster_n=1,
+                        cluster_k=1, is_dynamic_persistent=False, max_swizzle_size=2,
+                        device_capacity=9, use_tma_gather=False)
+    plan = HopperSwiGLUGatherPlan.from_pooled(
+        pool, weights, A_idx=flat, gather_work_table=descriptors, gather_work_table_ready=ready,
+        postact_out=output, config=config,
+    )
+    for epoch, (extent, routes) in enumerate(((2, 0), (8, 5), (12, 9), (4, 0), (4, 3))):
+        output.fill_(77)
+        flat.copy_((torch.arange(12, device="cuda") * 9 + epoch) % pool.shape[0])
+        active = 3 if routes else 0
+        binding = getattr(plan, bind_method)(extent, active)
+        assert binding.indices[0].shape == (extent,) and binding.output.shape == (extent, 128)
+        split = routes // 2
+        # Descriptor order differs from packed row order. The third descriptor
+        # has the empty-range encoding used to drain an early polling kernel.
+        descriptors.copy_(torch.tensor([[1, split, routes, 0], [0, 0, split, 0], [0, 0, 0, 0]],
+                                       dtype=torch.int32, device="cuda"))
+        ready.fill_(active)
+        events = []
+        binding.launch(plan_observer=events.append)
+        if not active:
+            assert not events
+        else:
+            assert ("key_start" in events) if epoch == 1 else (events == ["plan_reused"])
+            ref = []
+            for expert, indices in enumerate((flat[:split], flat[split:routes])):
+                gate, up = (pool[indices.long()].float() @ weights[expert].float()).chunk(2, -1)
+                ref.append(gated_to_pytorch_fn_map["swiglu"](gate, up))
+            torch.testing.assert_close(output[:routes].float(), torch.cat(ref), atol=6e-2, rtol=2e-3)
+        assert (output[routes:] == 77).all()
+
+
+@torch.inference_mode()
 @pytest.mark.parametrize("tokens", [(7, 11, 19), (0, 11, 19)])
 def test_gather_table_swiglu_unequal_buffers(tokens):
     """The activation frontend accepts independent token and route extents."""

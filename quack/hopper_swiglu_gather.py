@@ -31,11 +31,15 @@ class SwiGLUGatherLaunch:
     def _live_extra(self):
         rows = self._first_index.shape[0]
         fixed = self._plan._fixed_extra
+        if fixed is None:
+            return None
         indices = tuple(index[:rows] for index in fixed.a_idx_buffers)
         return MultiBufferGatherArguments(fixed.x_buffers, indices)
 
     @cached_property
     def indices(self):
+        if self._plan._fixed_extra is None:
+            return (self._first_index,)
         return (self._first_index, *self._live_extra.a_idx_buffers)
 
     def launch(self, *, plan_observer=None):
@@ -51,11 +55,20 @@ class HopperSwiGLUGatherPlan:
     inspect only metadata. The first nonempty launch resolves the ordinary QuACK plan.
     """
 
+    @classmethod
+    def from_pooled(cls, A, B, *, A_idx, **kwargs):
+        """Bind one receive pool, its flat index vector and a four-column gather table.
+
+        Pass the live flat index length (also the output extent) to bind or bind_launch.
+        Published descriptors determine which of those rows contain actual routes.
+        """
+        return cls((A,), B, A_idx=(A_idx,), **kwargs)
+
     def __init__(self, A, B, *, A_idx, gather_work_table, gather_work_table_ready,
                  postact_out, config, sm_count=None):
         self._xs, self._indices = tuple(A), tuple(A_idx)
-        if len(self._xs) < 2 or len(self._xs) != len(self._indices):
-            raise ValueError("prepared SwiGLU gather requires matching multi-buffer sources")
+        if not self._xs or len(self._xs) != len(self._indices):
+            raise ValueError("prepared SwiGLU gather requires matching sources and indices")
         first = self._xs[0]
         device = first.device
         if device.type != "cuda" or get_device_capacity(device)[0] != 9:
@@ -63,7 +76,7 @@ class HopperSwiGLUGatherPlan:
         if (config.device_capacity != 9 or config.is_dynamic_persistent or config.use_tma_gather
                 or config.cluster_n != 1 or config.cluster_k != 1 or config.swap_ab
                 or config.split_k != 1):
-            raise ValueError("prepared SwiGLU gather requires static SM90 multi-buffer scheduling")
+            raise ValueError("prepared SwiGLU gather requires static SM90 gather scheduling")
         if gather_work_table_ready is None or any(
             t.device != device for t in (*self._xs, *self._indices, B, postact_out,
                                          gather_work_table, gather_work_table_ready)
@@ -93,7 +106,8 @@ class HopperSwiGLUGatherPlan:
         self._table = gather_work_table
         self._ready = gather_work_table_ready
         self._output = postact_out
-        self._fixed_extra = MultiBufferGatherArguments(self._xs[1:], self._indices[1:])
+        self._fixed_extra = (MultiBufferGatherArguments(self._xs[1:], self._indices[1:])
+                             if len(self._xs) > 1 else None)
         self._max_source_rows = min(postact_out.shape[0] // len(self._xs),
                                     *(i.shape[0] for i in self._indices))
         self._config, self._sm_count = config, sm_count
