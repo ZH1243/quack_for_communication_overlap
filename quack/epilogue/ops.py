@@ -755,18 +755,19 @@ class ColVecLoad(VecLoad):
         thr_copy = copy_utils.tiled_copy_1d(
             dtype, ctx.num_epi_threads, num_copy_elems, is_async=True
         ).get_slice(ctx.tidx)
-        mVec = self._get_gmem_vec(param, ctx)
         tile_dim = self._tile_dim(ctx)
-        coord_idx = ctx.tile_coord_mnkl[self._coord_idx()]
-        gVec = cute.local_tile(mVec, (tile_dim,), (coord_idx,))
+        if const_expr(getattr(gemm, "gather_table", False)):
+            start, end = ctx.tile_coord_mnkl[0], ctx.tile_coord_mnkl[2]
+            gVec = cute.local_tile(cute.domain_offset((start,), param), (tile_dim,), (0,))
+            limit = cutlass.min(cutlass.max(end - start, Int32(0)), tile_dim)
+        else:
+            mVec = self._get_gmem_vec(param, ctx)
+            coord_idx = ctx.tile_coord_mnkl[self._coord_idx()]
+            gVec = cute.local_tile(mVec, (tile_dim,), (coord_idx,))
+            limit = min(ctx.varlen_manager.len_m(ctx.batch_idx) - coord_idx * tile_dim, tile_dim)
         tVgV = thr_copy.partition_S(gVec)
         tVsV = thr_copy.partition_D(smem_tensor)
         tVcV = thr_copy.partition_S(cute.make_identity_tensor(tile_dim))
-        # ColVec uses varlen-aware limit
-        limit = min(
-            ctx.varlen_manager.len_m(ctx.batch_idx) - coord_idx * tile_dim,
-            tile_dim,
-        )
         for m in cutlass.range(cute.size(tVsV.shape[1]), unroll_full=True):
             if tVcV[0, m] < tile_dim:  # Guard to avoid writing beyond the smem we've allocated
                 pred = cute.make_rmem_tensor(1, Boolean)

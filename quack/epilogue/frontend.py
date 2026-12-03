@@ -826,8 +826,13 @@ class EpiMod:
                 raise ValueError("gather_work_table requires static persistent scheduling")
             if cluster_N != 1:
                 raise ValueError("gather_work_table requires cluster_N=1")
-            if C is not None or self.sinks or self.prepass is not None:
-                raise ValueError("gather_work_table supports elementwise epilogues without C")
+            packed_hopper = (
+                get_device_capacity(A.device)[0] == 9 and self.mode == "packed_cd_b16x2"
+                and multi_buffer_gather is None and gather_work_table.ndim == 2
+                and gather_work_table.shape[1] == 4
+            )
+            if (C is not None and not packed_hopper) or self.sinks or self.prepass is not None:
+                raise ValueError("gather_work_table requires an elementwise epilogue; packed C requires pooled SM90")
             if add_to_output or rounding_mode != RoundingMode.RN:
                 raise ValueError(
                     "gather_work_table does not support reduce-add or stochastic rounding"

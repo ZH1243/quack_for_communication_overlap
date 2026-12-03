@@ -1686,13 +1686,23 @@ class GemmSm90(GemmTmaBase):
 
                 copy_C = None
                 if const_expr(has_C):
+                    if const_expr(self.gather_table):
+                        start, end = tile_coord_mnkl[0], tile_coord_mnkl[2]
+                        c_tensor = copy_utils.offset_ragged_tensor(
+                            mC_mnl, start, cutlass.max(end - start, Int32(0)), ragged_dim=0,
+                            ptr_shift=False,
+                        )
+                        c_coord = (Int32(0), tile_coord_mnkl[1], None, batch_idx)
+                    else:
+                        c_tensor = varlen_manager.offset_batch_epi(mC_mnl, batch_idx)
+                        c_coord = tile_coord_mnkl
                     copy_C_fn, _, _ = self.epilog_gmem_copy_and_partition(
                         tma_atom_c,
-                        varlen_manager.offset_batch_epi(mC_mnl, batch_idx),
+                        c_tensor,
                         self.cta_tile_shape_mnk[:2],
                         self.epi_tile,
                         sC,
-                        tile_coord_mnkl,
+                        c_coord,
                     )
                     copy_C = copy_utils.tma_producer_copy_fn(copy_C_fn, epi_pipeline)
                 if const_expr(has_epi_load):

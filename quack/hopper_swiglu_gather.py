@@ -25,7 +25,9 @@ class SwiGLUGatherLaunch:
         self._plan = plan
         self._first_index = plan._indices[0][:source_index_rows]
         self.table = plan._table[:table_rows]
-        self.output = plan._output[:source_index_rows * len(plan._indices)]
+        rows = source_index_rows * len(plan._indices)
+        self.output = plan._output[:rows]
+        self.preact = plan._preact[:rows] if plan._preact is not None else None
 
     @cached_property
     def _live_extra(self):
@@ -65,7 +67,7 @@ class HopperSwiGLUGatherPlan:
         return cls((A,), B, A_idx=(A_idx,), **kwargs)
 
     def __init__(self, A, B, *, A_idx, gather_work_table, gather_work_table_ready,
-                 postact_out, config, sm_count=None):
+                 postact_out, config, sm_count=None, preact_out=None):
         self._xs, self._indices = tuple(A), tuple(A_idx)
         if not self._xs or len(self._xs) != len(self._indices):
             raise ValueError("prepared SwiGLU gather requires matching sources and indices")
@@ -106,6 +108,12 @@ class HopperSwiGLUGatherPlan:
         self._table = gather_work_table
         self._ready = gather_work_table_ready
         self._output = postact_out
+        if preact_out is not None and (
+            preact_out.shape != (postact_out.shape[0], B.shape[2]) or preact_out.device != device
+            or preact_out.dtype != first.dtype or not preact_out.is_contiguous()
+        ):
+            raise ValueError("expected contiguous preactivation storage [M,2H] matching the output")
+        self._preact = preact_out
         self._fixed_extra = (MultiBufferGatherArguments(self._xs[1:], self._indices[1:])
                              if len(self._xs) > 1 else None)
         self._max_source_rows = min(postact_out.shape[0] // len(self._xs),
@@ -133,7 +141,7 @@ class HopperSwiGLUGatherPlan:
         if self._plan is None:
             # The frontend validates output M against the sum of the live index lengths.
             self._plan = _gemm_act_call(
-                self._xs[0], self._weights, None, binding.output, None, None, activation="swiglu",
+                self._xs[0], self._weights, binding.preact, binding.output, None, None, activation="swiglu",
                 A_idx=binding._first_index, gather_work_table=binding.table,
                 gather_work_table_ready=self._ready, multi_buffer_gather_args=binding._live_extra,
                 concat_layout=("B",), dynamic_scheduler=False, tuned=False, config=self._config,
@@ -145,7 +153,7 @@ class HopperSwiGLUGatherPlan:
         # SM90 takes each secondary index address from its fixed buffer. Published table
         # ranges bound every read. Only the first index, table and output need live shapes.
         run_gemm_epi_plan(
-            self._plan, self._xs[0], self._kernel_weights, None, None, {"mAuxOut": binding.output},
+            self._plan, self._xs[0], self._kernel_weights, binding.preact, None, {"mAuxOut": binding.output},
             A_idx=binding._first_index, gather_table=binding.table, gather_table_ready=self._ready,
             multi_buffer_gather=extra,
         )

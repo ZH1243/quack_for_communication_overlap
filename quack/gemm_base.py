@@ -1348,7 +1348,7 @@ class GemmTmaBase(GemmBase):
             # past a sequence end must load as zero, not the next sequence's.
             tma_atom_c, tma_tensor_c = self._make_tma_epi_atoms_and_tensors(
                 copy_utils.create_ragged_tensor_for_tma(mC, ragged_dim=0, ptr_shift=False)
-                if varlen_m and self.epilogue_zero_fill_varlen_m(epilogue_args)
+                if varlen_m and (getattr(self, "gather_table", False) or self.epilogue_zero_fill_varlen_m(epilogue_args))
                 else mC,
                 self.epi_c_smem_layout_staged,
                 self.epi_tile,
