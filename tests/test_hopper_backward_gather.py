@@ -39,3 +39,36 @@ def test_dgated_pooled_reordered_partial_tiles(weighted):
                                  (dh[lo:hi, 1::2], p * da * gate * sig),
                                  (aux[lo:hi], p * gate * sig * up)]:
             torch.testing.assert_close(result.float(), expected, atol=0.012, rtol=0.018)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="requires Hopper",
+)
+def test_down_weight_grad_gather_k_partial_m_tile():
+    from quack.gemm_interface import gemm
+
+    # The 264 features span two full M tiles and an eight-row tail on Hopper.
+    # Expert lengths count assignments, including repeated pooled rows.
+    m, n = 264, 96
+    offsets = (0, 67, 67, 80)
+    device = "cuda"
+    gen = torch.Generator(device=device).manual_seed(19)
+    do = torch.randint(-2, 3, (31, m), generator=gen, device=device).bfloat16()
+    pa = torch.randint(-1, 2, (offsets[-1], n), generator=gen, device=device).bfloat16()
+    indices = (torch.arange(offsets[-1], dtype=torch.int32, device=device) * 13 + 7) % len(do)
+    dw2 = do.new_full((len(offsets) - 1, n, m), torch.nan)
+    gemm(
+        do.T,
+        pa,
+        out=dw2.mT,
+        cu_seqlens_k=torch.tensor(offsets, dtype=torch.int32, device=device),
+        A_idx=indices,
+        tuned=False,
+    )
+
+    # Every integer sum is exactly representable in both FP32 and BF16.
+    for expert, (begin, end) in enumerate(zip(offsets, offsets[1:])):
+        gathered = do.index_select(0, indices[begin:end]).float()
+        expected = pa[begin:end].float().T @ gathered
+        torch.testing.assert_close(dw2[expert].float(), expected, rtol=0, atol=0)

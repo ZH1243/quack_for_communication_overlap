@@ -2001,6 +2001,7 @@ class GemmSm90(GemmTmaBase):
             mA_mk = cute.local_tile(
                 mA_mkl, (self.cta_tile_shape_mnk[0],), (tile_coord_mnkl[0], None)
             )
+        len_m = varlen_manager.len_m(batch_idx)
         len_k = varlen_manager.len_k(batch_idx)
         tiled_copy_A = self._make_gmem_tiled_copy_A(
             mA_mkl.element_type, self.a_layout, self.num_ab_load_warps * 32
@@ -2039,7 +2040,6 @@ class GemmSm90(GemmTmaBase):
                 limit_k=len_k,
             )
         elif const_expr(varlen_m):
-            len_m = varlen_manager.len_m(batch_idx)
             copy_A = copy_utils.gather_m_get_copy_fn(
                 thr_copy_A,
                 mA_mk,
