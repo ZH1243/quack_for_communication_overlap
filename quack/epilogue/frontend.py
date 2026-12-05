@@ -166,6 +166,7 @@ import cutlass.cute as cute
 from quack.cute_dsl_utils import get_device_capacity, mlir_namedtuple, torch2cute_dtype_map
 from quack.epilogue.ops import (
     ColVecLoad,
+    ColVecReduce,
     EpiOp,
     RowVecLoad,
     Scalar,
@@ -831,8 +832,13 @@ class EpiMod:
                 and multi_buffer_gather is None and gather_work_table.ndim == 2
                 and gather_work_table.shape[1] == 4
             )
-            if (C is not None and not packed_hopper) or self.sinks or self.prepass is not None:
+            if (C is not None and not packed_hopper) or self.prepass is not None:
                 raise ValueError("gather_work_table requires an elementwise epilogue; packed C requires pooled SM90")
+            if self.sinks and (
+                not packed_hopper
+                or any(type(op) is not ColVecReduce or op.combine != "add" for op in self.sinks.values())
+            ):
+                raise ValueError("gather_work_table reductions require pooled SM90 packed C/D and additive ColVecReduce")
             if add_to_output or rounding_mode != RoundingMode.RN:
                 raise ValueError(
                     "gather_work_table does not support reduce-add or stochastic rounding"

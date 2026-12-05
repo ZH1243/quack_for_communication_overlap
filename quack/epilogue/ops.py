@@ -1866,17 +1866,25 @@ class ColVecReduce(VecReduce):
 
         # Write to gmem
         tile_M = gemm.cta_tile_shape_mnk[0]
-        batch_idx = tile_coord_mnkl[3]
-        limit_m = min(varlen_manager.len_m(batch_idx) - tile_coord_mnkl[0] * tile_M, tile_M)
-        limit_n_tiles = param.shape[2] if not varlen_manager.varlen_m else param.shape[1]
-        if const_expr(not varlen_manager.varlen_m):
-            mColVec = param[batch_idx, None, tile_coord_mnkl[1]]
+        if const_expr(getattr(gemm, "gather_table", False)):
+            # The scheduler supplies this CTA's absolute packed row and the descriptor end.
+            start, end = tile_coord_mnkl[0], tile_coord_mnkl[2]
+            limit_m = cutlass.min(cutlass.max(end - start, Int32(0)), tile_M)
+            limit_n_tiles = param.shape[1]
+            mColVec = cute.domain_offset((start,), param[None, tile_coord_mnkl[1]])
+            gColVec = cute.local_tile(mColVec, (tile_M,), (0,))
         else:
-            mColVec = cute.domain_offset(
-                (varlen_manager.params.cu_seqlens_m[batch_idx],),
-                param[None, tile_coord_mnkl[1]],
-            )
-        gColVec = cute.local_tile(mColVec, (tile_M,), (tile_coord_mnkl[0],))
+            batch_idx = tile_coord_mnkl[3]
+            limit_m = min(varlen_manager.len_m(batch_idx) - tile_coord_mnkl[0] * tile_M, tile_M)
+            limit_n_tiles = param.shape[2] if not varlen_manager.varlen_m else param.shape[1]
+            if const_expr(not varlen_manager.varlen_m):
+                mColVec = param[batch_idx, None, tile_coord_mnkl[1]]
+            else:
+                mColVec = cute.domain_offset(
+                    (varlen_manager.params.cu_seqlens_m[batch_idx],),
+                    param[None, tile_coord_mnkl[1]],
+                )
+            gColVec = cute.local_tile(mColVec, (tile_M,), (tile_coord_mnkl[0],))
         if const_expr(use_swap_shuffle):
             in_warp0 = True if const_expr(warps_in_N == 1) else warp_n_idx == 0
             if tile_coord_mnkl[1] < limit_n_tiles and in_warp0 and lane_g < num_slices:

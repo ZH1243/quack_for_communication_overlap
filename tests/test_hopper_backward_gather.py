@@ -4,32 +4,45 @@ import torch
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
                     reason="requires Hopper")
-@pytest.mark.parametrize("weighted", (False, True))
-def test_dgated_pooled_reordered_partial_tiles(weighted):
+@pytest.mark.parametrize(
+    "weighted,reduce_scores,n,swizzle",
+    [(False, False, 256, 1), (True, False, 256, 1),
+     (True, True, 272, 1), (True, True, 448, 2)],
+)
+def test_dgated_pooled_reordered_partial_tiles(weighted, reduce_scores, n, swizzle):
     from quack.epilogue.library import dgated_mod
 
     device, dtype = "cuda", torch.bfloat16
     gen = torch.Generator(device=device).manual_seed(23)
     def tensor(*shape):
         return torch.randn(shape, device=device, dtype=dtype, generator=gen)
-    rows, n, k = 297, 256, 128
-    grad, w = tensor(311, k), tensor(2, n, k) / k**0.5
+    rows, k, tile_n = 297, 128, 128
+    n_tiles = (n + tile_n - 1) // tile_n
+    grad, w = tensor(311, k), tensor(3, n, k) / k**0.5
     h = tensor(rows, 2*n)
     indices = torch.randint(len(grad), (rows,), device=device, generator=gen, dtype=torch.int32)
+    indices[34] = indices[0]
     scale = torch.rand(rows, device=device, generator=gen) if weighted else None
-    # The expert-1 tile is intentionally first. Its 263 rows use two M clusters.
-    tiles = [(1, 34, 290), (0, 0, 34), (1, 290, rows)]
-    table = torch.tensor([[e, lo, hi, group] for e, lo, hi in tiles for group in (0, 1)],
+    if weighted:
+        scale[::17] = 0
+    # One empty expert, a full cluster and partial clusters in publication order.
+    tiles = [(2, 34, 290), (0, 0, 34), (2, 290, rows)]
+    descriptors = [*tiles, (1, rows, rows)]
+    table = torch.tensor([[e, lo, hi, group] for e, lo, hi in descriptors
+                          for group in range(0, n_tiles, swizzle)],
                          device=device, dtype=torch.int32)
     ready = torch.full((1,), len(table), dtype=torch.int32, device=device)
     dh, aux = torch.full_like(h, torch.nan), torch.full_like(h[:, :n], torch.nan)
     args = {"mAuxOut": aux}
     if weighted:
         args["mColVecBroadcast"] = scale
-    dgated_mod("swiglu", has_scale=weighted, has_reduce=False).gemm(
+    if reduce_scores:
+        storage = torch.full((rows + 256, n_tiles), torch.nan, device=device, dtype=torch.float32)
+        partials = args["mColVecReduce"] = storage[128:128 + rows]
+    dgated_mod("swiglu", has_scale=weighted, has_reduce=reduce_scores).gemm(
         grad, w, dh, h, epi_args=args, A_idx=indices, gather_work_table=table,
-        gather_work_table_ready=ready, tile_M=128, tile_N=128, tile_K=64,
-        cluster_M=2, max_swizzle_size=1)
+        gather_work_table_ready=ready, tile_M=128, tile_N=tile_n, tile_K=64,
+        cluster_M=2, max_swizzle_size=swizzle)
     for e, lo, hi in tiles:
         gate, up = h[lo:hi, ::2].float(), h[lo:hi, 1::2].float()
         da = grad[indices[lo:hi].long()].float() @ w[e].float().T
@@ -39,6 +52,12 @@ def test_dgated_pooled_reordered_partial_tiles(weighted):
                                  (dh[lo:hi, 1::2], p * da * gate * sig),
                                  (aux[lo:hi], p * gate * sig * up)]:
             torch.testing.assert_close(result.float(), expected, atol=0.012, rtol=0.018)
+        if reduce_scores:
+            products = gate * sig * up * da
+            expected = torch.stack([cols.sum(dim=1) for cols in products.split(tile_n, dim=1)], dim=1)
+            torch.testing.assert_close(partials[lo:hi], expected, atol=0.002, rtol=0.002)
+    if reduce_scores:
+        assert storage[:128].isnan().all() and storage[128 + rows:].isnan().all()
 
 
 @pytest.mark.skipif(

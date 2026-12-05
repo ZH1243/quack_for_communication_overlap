@@ -660,7 +660,10 @@ def dact_mod(activation, *, has_scale=False, has_reduce=False):
 @functools.lru_cache(maxsize=None)
 def dgated_mod(activation, *, has_scale, has_reduce):
     """gemm_dgated as a mod: acc = dout (per pair), c = packed (x, y) preact.
-    Reduce accumulates postact * unscaled dout; postact is scaled after."""
+    Reduce accumulates postact * unscaled dout before scaling the postactivation.
+    With a pooled SM90 gather table, pass FP32 mColVecReduce[packed_row, N_tile].
+    Sum its last dimension to recover one score gradient per routed row.
+    """
     dgate = dgate_fn_map[activation]
     params, body = ["c"], []
     if has_scale:
