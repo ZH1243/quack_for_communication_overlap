@@ -97,28 +97,33 @@ def test_down_weight_grad_gather_k_partial_m_tile():
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
     reason="requires Hopper",
 )
-def test_concat_b_k_scatter_reduction():
+@pytest.mark.parametrize(
+    "tile_m,k,group_size", [(128, 128, 1), (192, 4096, 4)], ids=["small", "h800-warmup"]
+)
+def test_concat_b_k_scatter_reduction(tile_m, k, group_size):
     from quack.gemm import build_scatter_row_addresses, gemm
 
     device = "cuda"
     rng = torch.Generator(device=device).manual_seed(814)
-    # Integers keep each dot and both contributions to the shared row exact in BF16.
+
     def values(*shape):
         return torch.randint(-1, 2, shape, device=device, generator=rng).bfloat16()
 
-    tile, k = 128, 128
-    n = 2 * tile
+    tile = 128
+    n = 2 * group_size * tile
     dh = values(3, k)
+    # Spread 64 gate/up pairs across K. Even two contributions fit exactly in BF16.
+    dh.view(3, 64, -1)[:, :, 2:] = 0
     w1 = values(3, k, n).mT
     mapping = torch.tensor([[1, 0], [0, 1], [1, 0]], device=device)
-    outputs = tuple(dh.new_zeros((2, 2 * tile)) for _ in range(2))
+    outputs = tuple(dh.new_zeros((n // tile, 2 * tile)) for _ in range(2))
     addresses = build_scatter_row_addresses(outputs, mapping, tile_n=tile, reduce=True)
-    # One resident CTA. Each pair of descriptors completes one column group.
-    table = [[e, lo, hi, g] for g in range(2) for e, lo, hi in [(0, 0, 2), (2, 2, 3)]]
+    # Each descriptor spans one wave. Both routed experts must finish to publish a group.
+    table = [[e, lo, hi, base] for base in (0, group_size) for e, lo, hi in ((0, 0, 2), (2, 2, 3))]
     counter = torch.zeros(2, dtype=torch.int32, device=device)
     kwargs = dict(
-        C=None, tile_count_semaphore=None, tile_M=128, tile_N=tile, cluster_M=1, cluster_N=1,
-        pingpong=True, max_swizzle_size=1, sm_count=1,
+        C=None, tile_count_semaphore=None, tile_M=tile_m, tile_N=tile, cluster_M=1, cluster_N=1,
+        pingpong=True, max_swizzle_size=group_size, sm_count=group_size,
         A_idx=torch.arange(3, device=device, dtype=torch.int32),
         gather_work_table=torch.tensor(table, device=device, dtype=torch.int32),
         epilogue_store="bulk_rows_reduce", scatter_table=addresses, multi_buffer_scatter=True,
@@ -129,9 +134,9 @@ def test_concat_b_k_scatter_reduction():
     logical_dh = torch.cat((dh[:, ::2], dh[:, 1::2]), dim=1).float()
     rows = torch.cat((logical_dh[:2] @ w1[0].float().T, logical_dh[2:] @ w1[2].float().T))
     expected = rows.new_zeros((4, n)).index_add_(0, 2 * mapping[:, 0] + mapping[:, 1], rows)
-    actual = torch.cat([out.view(2, 2, tile).transpose(0, 1).reshape(2, n) for out in outputs])
+    actual = torch.cat([out.view(-1, 2, tile).transpose(0, 1).reshape(2, n) for out in outputs])
     torch.testing.assert_close(actual.float(), expected, rtol=0, atol=0)
-    assert counter.tolist() == [4, 2]
+    assert counter.tolist() == [len(table) * group_size, 2]
 
     for layout, weight in [(("A",), w1), (("B", "out"), w1), (("B",), w1.contiguous())]:
         with pytest.raises(ValueError, match="concat requires"):

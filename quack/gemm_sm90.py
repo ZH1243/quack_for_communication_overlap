@@ -217,7 +217,19 @@ class GemmSm90(GemmTmaBase):
         self.bulk_row_reduce = epilogue_store == "bulk_rows_reduce"
         self.bulk_row_store = epilogue_store in ("bulk_rows", "bulk_rows_reduce")
         if self.bulk_row_store:
-            assert self.arch == 90 and split_k == 1 and not concat_layout
+            assert self.arch == 90 and split_k == 1
+            if concat_layout:
+                # _build_gemm_plan checks the B strides, scatter buffers and ready prefix.
+                # Only B's TMA load changes for the single-source dX reduction.
+                assert (
+                    concat_layout == ("B",)
+                    and self.bulk_row_reduce
+                    and n_tile_major_output
+                    and gather_table
+                    and gather_table_num_buffers == 1
+                    and pingpong
+                    and a_dtype in (cutlass.Float16, cutlass.BFloat16)
+                ), "bulk-row concat requires the B-only grouped dX reduction"
         # The MMA compute dtype for A. Without a transform, mA must arrive
         # typed exactly this; a layout-owning transform decouples storage
         # (self.a_dtype, from the tensor) from compute and must produce
