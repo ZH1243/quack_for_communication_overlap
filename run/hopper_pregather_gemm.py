@@ -904,7 +904,12 @@ def prepare_grouped_inputs(
     )
 
 
-def make_launch(args: argparse.Namespace, inputs: PregatherInputs):
+def make_launch(args: argparse.Namespace, inputs: PregatherInputs, *, interleave_b_k: bool = False):
+    """For fused input gradients, pair interleaved A columns with the two halves of B's K."""
+    if interleave_b_k and (
+        args.activation is not None or args.down_projection or not args.gather_table
+    ):
+        raise ValueError("interleave_b_k requires a plain gather-table GEMM")
     capacity = device_capacity_for_args(args, inputs.A.device)
     bulk_store_config = bulk_store_config_for_args(args)
     # QuACK's plain low-level API expects B as [E, N, K]. This is a zero-copy
@@ -1003,6 +1008,7 @@ def make_launch(args: argparse.Namespace, inputs: PregatherInputs):
                 n_tile_major_output=args.n_tile_major_output,
                 sm_count=getattr(args, "sm_count", None),
                 route_weights=inputs.route_weights,
+                concat_layout=("B",) if interleave_b_k else None,
             )
 
         if args.down_projection:

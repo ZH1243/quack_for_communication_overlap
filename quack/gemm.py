@@ -1288,8 +1288,8 @@ def _build_gemm_plan(
             logical_rows = A_idx.shape[0] if A_idx is not None else A.shape[0]
             if scatter_table.shape[0] != logical_rows or D.shape[1] != B.shape[1]:
                 raise ValueError("scatter addresses must match logical routed rows and output N")
-            if any(t is not None for t in (SFA, SFB, SFD, SFDCol)) or concat_layout:
-                raise ValueError("multi_buffer_scatter does not support block scaling or concat")
+            if any(t is not None for t in (SFA, SFB, SFD, SFDCol)):
+                raise ValueError("multi_buffer_scatter does not support block scaling")
     gather_table = gather_work_table is not None
     gather_table_num_buffers = (
         len(multi_buffer_gather_args.x_buffers) + 1
@@ -1331,9 +1331,9 @@ def _build_gemm_plan(
             raise ValueError(
                 "gather_work_table does not support add_to_output or stochastic rounding"
             )
-        if batch_idx_permute is not None or concat_layout or has_ag:
+        if batch_idx_permute is not None or has_ag:
             raise ValueError(
-                "gather_work_table is incompatible with batch permutation, concat, and AllGather"
+                "gather_work_table is incompatible with batch permutation and AllGather"
             )
         if SFA is not None or SFB is not None or SFD is not None or SFDCol is not None:
             raise ValueError("gather_work_table does not support block-scaled operands or outputs")
@@ -1457,6 +1457,22 @@ def _build_gemm_plan(
         assert B.stride(-2) == 1, "varlen_k requires B to be n-major"
 
     device_capacity = get_device_capacity(A.device)
+    if concat_layout and (
+        gather_table or multi_buffer_scatter or epilogue_store in ("bulk_rows", "bulk_rows_reduce")
+    ):
+        # The SM90 mainloop interleaves the non-unit-stride mode before building B's
+        # TMA descriptor. N-major B[E, N, K] selects K and leaves scatter N untouched.
+        if not (
+            concat_layout == ("B",) and device_capacity[0] == 9
+            and gather_table and multi_buffer_scatter and n_tile_major_output
+            and epilogue_store == "bulk_rows_reduce" and wave_ready_prefix is not None
+            and route_weights is None and A.dtype in (torch.float16, torch.bfloat16)
+            and B.ndim == 3 and B.stride(1) == 1 and B.stride(2) != 1 and B.shape[2] % 2 == 0
+        ):
+            raise ValueError(
+                "gather/scatter/bulk-row concat requires SM90 B-only, N-major B with even K, "
+                "FP16/BF16 and unweighted N-tile-major multi-buffer reduction with ready groups"
+            )
     if bulk_store_config is not None:
         if not isinstance(bulk_store_config, BlackwellBulkStoreConfig):
             raise TypeError("bulk_store_config must be a BlackwellBulkStoreConfig")
@@ -1482,10 +1498,8 @@ def _build_gemm_plan(
     if epilogue_store in ("bulk_rows", "bulk_rows_reduce"):
         if device_capacity[0] not in (9, 10, 11):
             raise ValueError(f"{epilogue_store} epilogue requires SM90, SM100, or SM110")
-        if add_to_output or split_k != 1 or concat_layout:
-            raise ValueError(
-                f"{epilogue_store} does not support add_to_output, split-K, or concat"
-            )
+        if add_to_output or split_k != 1:
+            raise ValueError(f"{epilogue_store} does not support add_to_output or split-K")
         if D.dtype not in (torch.float16, torch.bfloat16, torch.float32):
             raise ValueError(f"{epilogue_store} requires FP16, BF16, or FP32 output")
         if SFD is not None or SFDCol is not None:
